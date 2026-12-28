@@ -1,12 +1,38 @@
 import asyncio
 import json
+import os
 import time
 import aiohttp
 import websockets
+from aiohttp import web
 from datetime import datetime, timezone, timedelta
 
-BOT_TOKEN = "9060841602:AAHvxl3noJ-YHx20WO16tKfnLcr-f9WS9ng"
-CHAT_ID   = 8532748824
+
+def load_credentials():
+    """Берёт токен из env (Infrlo) или из secrets.json (локально)."""
+    token = os.environ.get("TG_BOT_TOKEN")
+    chat_raw = os.environ.get("TG_CHAT_ID")
+    if not token or not chat_raw:
+        cfg_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "secrets.json")
+        if os.path.exists(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                token = token or cfg.get("bot_token")
+                chat_raw = chat_raw or cfg.get("chat_id")
+            except Exception as e:
+                print("Ошибка чтения secrets.json:", e)
+    if not token or not chat_raw:
+        raise SystemExit(
+            "ОШИБКА: не задан токен бота!\n"
+            "На Infrlo задайте env-переменные TG_BOT_TOKEN и TG_CHAT_ID.\n"
+            "Локально — файл secrets.json рядом с bot.py."
+        )
+    return token, int(chat_raw)
+
+
+BOT_TOKEN, CHAT_ID = load_credentials()
 
 COINS    = ["BTC", "ETH", "SOL", "LTC", "XRP", "DOGE", "NEAR", "APT",
             "DOT", "OP", "ORDI", "GRAM", "STRK", "NOT", "WIF", "HYPE",
@@ -49,7 +75,7 @@ TOP_ATTN     = 5
 TOP_INTERP   = 5
 TOP_DIV      = 5
 
-MAX_TG_LEN   = 3400    # безопасный лимит в UTF-16 units (Telegram max 4096)
+MAX_TG_LEN   = 3400
 
 
 def threshold_for(coin):
@@ -80,7 +106,6 @@ def _f(x, default=0.0):
 
 
 def tg_len(s):
-    """Длина строки как её считает Telegram — в UTF-16 code units."""
     return len(s.encode("utf-16-le")) // 2
 
 
@@ -433,7 +458,6 @@ async def fetch_klines(s, symbol, interval="4h", limit=101):
     if not j or not isinstance(j, list): return None
     try:
         now_ms = int(time.time() * 1000)
-        # Оставляем ТОЛЬКО закрытые свечи: closeTime (k[6]) < now
         closed = [k for k in j
                   if isinstance(k, list) and len(k) > 9 and _f(k[6]) < now_ms]
         if len(closed) < 2:
@@ -465,7 +489,6 @@ async def enqueue(text):
 
 
 def split_by_utf16(text, limit):
-    """Делит строку на части, каждая <= limit UTF-16 units (по границам строк)."""
     if tg_len(text) <= limit:
         return [text]
     parts = []
@@ -475,7 +498,6 @@ def split_by_utf16(text, limit):
         if tg_len(candidate) > limit:
             if current:
                 parts.append(current)
-            # если одна строка сама длиннее limit — режем по символам
             while tg_len(line) > limit:
                 cut = limit
                 while cut > 0 and tg_len(line[:cut]) > limit:
@@ -498,7 +520,6 @@ async def sender():
         while True:
             text = await q.get()
             url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-            sent_ok = False
             for attempt in range(3):
                 try:
                     async with s.post(url, json={
@@ -507,7 +528,6 @@ async def sender():
                         "disable_web_page_preview": True,
                     }) as r:
                         if r.status == 200:
-                            sent_ok = True
                             break
                         body = ""
                         try:
@@ -523,7 +543,6 @@ async def sender():
                             await asyncio.sleep(retry)
                             continue
                         print(f"TG ERROR {r.status}: {body[:300]}")
-                        # Если сообщение слишком длинное — режем и досылаем
                         if r.status == 400 and "too long" in body.lower():
                             pieces = split_by_utf16(text, MAX_TG_LEN)
                             if len(pieces) > 1:
@@ -533,8 +552,6 @@ async def sender():
                 except Exception as e:
                     print("sender:", e)
                     await asyncio.sleep(3)
-            if not sent_ok:
-                pass
             await asyncio.sleep(0.2)
 
 
@@ -1326,9 +1343,7 @@ def build_price_oi_summary(results):
 
 
 def pack_messages(header, blocks, limit=MAX_TG_LEN):
-    """Упаковка по UTF-16 units. Шапка гарантированно уходит первой."""
     if tg_len(header) > limit:
-        # Если сама шапка слишком большая — режем на части
         header_parts = split_by_utf16(header, limit)
         messages = list(header_parts)
     else:
@@ -1344,7 +1359,6 @@ def pack_messages(header, blocks, limit=MAX_TG_LEN):
             else:
                 if current:
                     messages.append(current)
-                # Если одиночный блок больше лимита — режем его
                 if tg_len(block) > limit:
                     for p in split_by_utf16(block, limit):
                         messages.append(p)
@@ -1356,7 +1370,6 @@ def pack_messages(header, blocks, limit=MAX_TG_LEN):
             messages.append(current)
         return messages
 
-    # Если шапка ушла отдельными частями — пакyем блоки отдельно
     current = ""
     for block in blocks:
         candidate = (current + "\n\n" + block) if current else block
@@ -1496,14 +1509,33 @@ async def oi_funding():
                 print("OI:", e)
 
 
+# ---------- health server для Infrlo ----------
+
+async def health_server():
+    port = int(os.environ.get("PORT", "8080"))
+
+    async def handle_health(request):
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_get("/", handle_health)
+    app.router.add_get("/health", handle_health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"Health server on :{port}")
+
+
 async def main():
     tasks = [
-        asyncio.create_task(sender(),       name="sender"),
-        asyncio.create_task(liq_flusher(),  name="liq_flusher"),
-        asyncio.create_task(oi_funding(),   name="oi_funding"),
-        asyncio.create_task(binance_liq(),  name="binance_liq"),
-        asyncio.create_task(bybit_liq(),    name="bybit_liq"),
-        asyncio.create_task(okx_liq(),      name="okx_liq"),
+        asyncio.create_task(health_server(), name="health"),
+        asyncio.create_task(sender(),        name="sender"),
+        asyncio.create_task(liq_flusher(),   name="liq_flusher"),
+        asyncio.create_task(oi_funding(),    name="oi_funding"),
+        asyncio.create_task(binance_liq(),   name="binance_liq"),
+        asyncio.create_task(bybit_liq(),     name="bybit_liq"),
+        asyncio.create_task(okx_liq(),       name="okx_liq"),
     ]
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
     for t in done:
